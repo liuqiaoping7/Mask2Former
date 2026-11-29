@@ -42,11 +42,12 @@ __global__ void alpha_pad_kernel(const float* __restrict__ a, float* __restrict_
 
 template <int M>
 __global__ void compose_kernel(const uint8_t* __restrict__ fr, const uint8_t* __restrict__ bg, const float* __restrict__ A,
-                               uint8_t* __restrict__ out, int H, int W, int h, int w, float sy, float sx, Args g) {
+                               uint8_t* __restrict__ out, int H, int W, int h, int w, float sy, float sx, Args g,
+                               int eyes) {
   int q = blockIdx.x * blockDim.x + threadIdx.x;  // quad index in the row: 4 pixels = 12 bytes
   int y = blockIdx.y;
-  if (q * 4 >= 2 * W) return;
-  size_t o = ((size_t)y * 2 * W + q * 4) * 3;
+  if (q * 4 >= eyes * W) return;
+  size_t o = ((size_t)y * eyes * W + q * 4) * 3;
   uint32_t f32[3], b32[3], r32[3];
   const uint32_t* fp = reinterpret_cast<const uint32_t*>(fr + o);
   const uint32_t* bp = reinterpret_cast<const uint32_t*>(bg + o);
@@ -121,17 +122,18 @@ __global__ void to_rgba_kernel(const uint8_t* __restrict__ src, int row, int c, 
 }  // namespace
 
 void compose(Mode mode, const uint8_t* frame, const uint8_t* bg, const float* alpha, float* apad, int apitch,
-             uint8_t* out, int H, int W, int h, int w, const Pip& pip, cudaStream_t s) {
-  if (W % 2) throw std::runtime_error("eye width must be even (4-pixel vector access)");
+             uint8_t* out, int H, int W, int h, int w, const Pip& pip, cudaStream_t s, int eyes) {
+  if ((eyes * W) % 4) throw std::runtime_error("frame width must be a multiple of 4 (4-pixel vector access)");
+  if (eyes != 2 && pip.on) throw std::runtime_error("PiP needs a stereo frame");
   float sy = (float)h / H, sx = (float)w / W;
   Args g = {};
   g.p = pip;
   if (mode == TEX_POINT) {
-    g.a[0] = tex_1d<float>(alpha, (size_t)2 * h * w);
+    g.a[0] = tex_1d<float>(alpha, (size_t)eyes * h * w);
     if (pip.on) g.src[0] = tex_1d<unsigned char>(pip.src, (size_t)pip.Hs * pip.src_row);
   } else if (mode == TEX_LINEAR) {
-    alpha_pad_kernel<<<dim3((w + 255) / 256, 2 * h), 256, 0, s>>>(alpha, apad, h, w, apitch);
-    for (int e = 0; e < 2; ++e)
+    alpha_pad_kernel<<<dim3((w + 255) / 256, eyes * h), 256, 0, s>>>(alpha, apad, h, w, apitch);
+    for (int e = 0; e < eyes; ++e)
       g.a[e] = tex_2d<float>(apad + (size_t)e * h * apitch, w, h, (size_t)apitch * 4, cudaReadModeElementType);
     if (pip.on) {
       if (!pip.rgba_ready)
@@ -146,10 +148,10 @@ void compose(Mode mode, const uint8_t* frame, const uint8_t* bg, const float* al
       g.nx = (int)fmaxf(1.f, rintf(g.fx / 2));
     }
   }
-  dim3 blk(128), grd((2 * W / 4 + 127) / 128, H);
+  dim3 blk(128), grd((eyes * W / 4 + 127) / 128, H);
   int n = 2 * pip.ph * pip.pw;
 #define RUN(M)                                                                     \
-  compose_kernel<M><<<grd, blk, 0, s>>>(frame, bg, alpha, out, H, W, h, w, sy, sx, g); \
+  compose_kernel<M><<<grd, blk, 0, s>>>(frame, bg, alpha, out, H, W, h, w, sy, sx, g, eyes); \
   if (pip.on) pip_kernel<M><<<(n + 63) / 64, 64, 0, s>>>(out, W, g)
   if (mode == GLOBAL) { RUN(0); }
   else if (mode == TEX_POINT) { RUN(1); }

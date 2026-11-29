@@ -29,14 +29,17 @@ void upload(Dev<T>& dev, Pin<T>& pin, const Mat& m, cudaStream_t s) {
 
 Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Timer* timer, const PipelineConfig& cfg)
     : seg_(seg), timer_(timer), cfg_(cfg) {
-  W_ = first_frame.cols / 2;
+  eyes_ = cfg_.stereo ? 2 : 1;
+  if (eyes_ == 1 && !cfg_.pip.empty()) throw std::runtime_error("PiP needs a stereo input");
+  W_ = first_frame.cols / eyes_;
   H_ = first_frame.rows;
   ws_ = geo::work_size(W_, H_);
   prm_ = geo::work_params(ws_.h);
   const int w = ws_.w, h = ws_.h, W = W_, H = H_;
   n_ = w * h;
   cv::Size ws(w, h);
-  size_t frame_bytes = (size_t)H * 2 * W * 3;
+  const size_t row = (size_t)eyes_ * W * 3;
+  size_t frame_bytes = row * H;
 
   in_ = seg_.make_input(H, W);
   seg_out_ = seg_.make_output(w, h);
@@ -46,18 +49,23 @@ Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Ti
   bg_.alloc(frame_bytes);
   out_.alloc(frame_bytes);
 
-  Mat L0 = first_frame.colRange(0, W), R0 = first_frame.colRange(W, 2 * W);
-  CU(cudaMemcpy2D(frame_.p, (size_t)2 * W * 3, first_frame.data, first_frame.step, (size_t)2 * W * 3, H,
-                  cudaMemcpyHostToDevice));
+  Mat L0 = first_frame.colRange(0, W);
+  CU(cudaMemcpy2D(frame_.p, row, first_frame.data, first_frame.step, row, H, cudaMemcpyHostToDevice));
   auto segment_eyes = [&] {
-    for (int e = 0; e < 2; ++e) {
-      seg_.preprocess(*in_, e, frame_.p + (size_t)e * W * 3, 2 * W * 3, frame_.p, frame_.n, main_);
+    for (int e = 0; e < eyes_; ++e) {
+      seg_.preprocess(*in_, e, frame_.p + (size_t)e * W * 3, (int)row, frame_.p, frame_.n, main_);
       seg_.person(*in_, e, *seg_out_, main_, nullptr);
     }
     CU(cudaStreamSynchronize(main_));
   };
   for (int i = 0; i < 2; ++i) segment_eyes();  // warm-up
 
+  worker_ = std::make_unique<geo::Pool>(1);
+  if (eyes_ == 1) {
+    Mat bg = down(bg_sbs, cv::Size(W, H), cv::INTER_LINEAR);
+    CU(cudaMemcpy2D(bg_.p, row, bg.data, bg.step, row, H, cudaMemcpyHostToDevice));
+  } else {
+  Mat R0 = first_frame.colRange(W, 2 * W);
   Mat gL0 = gray(down(L0, ws)), gR0 = gray(down(R0, ws));
   auto range = geo::disparity_range(gL0, gR0);
   stereo_ = std::make_unique<geo::Stereo>(range.first, range.second);
@@ -65,7 +73,6 @@ Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Ti
     stereo_r_ = std::make_unique<geo::Stereo>(range.first, range.second);
     gpool_ = std::make_unique<geo::Pool>(cfg_.geo_threads - 1);
   }
-  worker_ = std::make_unique<geo::Pool>(1);
 
   // virtual background + depth placement
   Mat bgL = down(bg_sbs.colRange(0, bg_sbs.cols / 2).clone(), cv::Size(W, H), cv::INTER_LINEAR);
@@ -89,6 +96,7 @@ Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Ti
     Mat both;
     cv::hconcat(bgL, bgR, both);
     CU(cudaMemcpy(bg_.p, both.data, frame_bytes, cudaMemcpyHostToDevice));
+  }
   }
 
   // GPU post-processing buffers
@@ -181,6 +189,15 @@ Pipeline::~Pipeline() {
   k::clear_textures();  // the cached texture objects point into buffers freed with this pipeline
 }
 
+void Pipeline::reset() {
+  for (auto& g : prev_gray_) g.release();
+  have_prev_ = false;
+  have_ema_[0] = have_ema_[1] = false;
+  ema_cur_[0] = ema_cur_[1] = 0;
+  cur_ = 0;
+  person_disp_ = (float)init_person_disp_;
+}
+
 // ------------------------------------------------------------------ CPU worker
 Geometry Pipeline::geometry(const Mat& L, const Mat& R) {
   Geometry g;
@@ -188,11 +205,17 @@ Geometry Pipeline::geometry(const Mat& L, const Mat& R) {
     Timer::Scope t(timer_, "geo.downscale", false);
     cv::Size ws(ws_.w, ws_.h);
     g.gL = gray(down(L, ws));
-    g.gR = gray(down(R, ws));
+    if (eyes_ == 2) g.gR = gray(down(R, ws));
   }
   const Mat pL = prev_gray_[0], pR = prev_gray_[1];
   g.has_flow = !pL.empty();
-  if (geo_par_) {
+  if (eyes_ == 1) {
+    Timer::Scope t(timer_, "geo.flow", false);
+    if (g.has_flow) {
+      g.flow[0] = flow_(g.gL, pL);
+      g.flow[1] = flow_(pL, g.gL);
+    }
+  } else if (geo_par_) {
     Timer::Scope t(timer_, "geo.parallel", false);  // left / right SGBM and the two flow pairs concurrently
     auto fr = gpool_->submit([&] { return stereo_r_->right(g.gL, g.gR); });
     std::future<void> ffl, ffr;
@@ -229,11 +252,13 @@ Geometry Pipeline::geometry(const Mat& L, const Mat& R) {
 void Pipeline::upload_geometry(const Geometry& g) {
   Timer::Scope t(timer_, "geo.upload", false);
   upload(gray_[0], gray_pin_[0], g.gL, up_);
-  upload(gray_[1], gray_pin_[1], g.gR, up_);
-  upload(disp_[0], disp_pin_[0], g.dL, up_);
-  upload(disp_[1], disp_pin_[1], g.dR, up_);
+  if (eyes_ == 2) {
+    upload(gray_[1], gray_pin_[1], g.gR, up_);
+    upload(disp_[0], disp_pin_[0], g.dL, up_);
+    upload(disp_[1], disp_pin_[1], g.dR, up_);
+  }
   if (g.has_flow)
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 2 * eyes_; ++i) {
       Mat flat = g.flow[i].reshape(1);  // (h, 2 w)
       upload(flow_dev_[i], flow_pin_[i], flat, up_);
     }
@@ -254,10 +279,10 @@ void Pipeline::post(const Geometry& g) {
   std::string t = "_" + std::to_string(frames_ - 1);
   PersonOut& o = *seg_out_;
 
-  for (int e = 0; e < 2; ++e) { OpScope op_("u8_to_f32", s); k::u8_to_f32(gray_[e], g_[e][cur_], n, s); }
+  for (int e = 0; e < eyes_; ++e) { OpScope op_("u8_to_f32", s); k::u8_to_f32(gray_[e], g_[e][cur_], n, s); }
   bool flows = g.has_flow && have_prev_;
   if (flows)
-    for (int e = 0; e < 2; ++e) {  // fw-bw consistency + photometric check
+    for (int e = 0; e < eyes_; ++e) {  // fw-bw consistency + photometric check
       const float *fb = flow_dev_[2 * e], *ff = flow_dev_[2 * e + 1];
       { OpScope op_("deinterleave2", s); k::deinterleave2(ff, ff_chw_, n, s); }
       { OpScope op_("warp", s); k::warp(mode, ff_chw_, 2, h, w, fb, fb + 1, 2, ff_at_, pad_, s); }
@@ -271,6 +296,7 @@ void Pipeline::post(const Geometry& g) {
   have_prev_ = true;
 
   // disparity fill: person disparity inside the dilated person band, median disparity elsewhere
+  if (eyes_ == 2) {
   for (int e = 0; e < 2; ++e) dilate_band(o.hard[e], o.prob[e], band_[e]);
   { OpScope op_("erode", s); k::erode(o.hard[0], tmp8_, core_, h, w, prm_.core, s); }
   float pd = 0.f, dd = 0.f;
@@ -280,9 +306,10 @@ void Pipeline::post(const Geometry& g) {
     if (!k::nanmedian(disp_[0], nullptr, n, scratch_, &dd, s)) dd = 0.f;
   }
   for (int e = 0; e < 2; ++e) { OpScope op_("fill_disparity", s); k::fill_disparity(disp_[e], band_[e], person_disp_, dd, filled_[e], n, s); }
+  }
 
   float* tcur[2];
-  for (int e = 0; e < 2; ++e) {
+  for (int e = 0; e < eyes_; ++e) {
     // soft alpha + guided filter
     { OpScope op_("soft_alpha", s); k::soft_alpha(o.prob[e], cfg_.soft_lo, cfg_.soft_hi, soft_, n, s); }
     { OpScope op_("guided_stack", s); k::guided_stack(g_[e][cur_], soft_, guide_, stack4_, n, s); }
@@ -308,16 +335,20 @@ void Pipeline::post(const Geometry& g) {
 
   // stereo fusion: average with the other eye's alpha warped through the filled disparity
   float *aL = alpha_, *aR = alpha_ + n;
+  if (eyes_ == 1) {
+    CU(cudaMemcpyAsync(aL, tcur[0], n * sizeof(float), cudaMemcpyDeviceToDevice, s));
+  } else {
   { OpScope op_("negate", s); k::negate(filled_[0], neg_, n, s); }
   { OpScope op_("warp", s); k::warp(mode, tcur[1], 1, h, w, neg_, nullptr, 1, warped_, pad_, s); }
   { OpScope op_("average", s); k::average(tcur[0], warped_, aL, n, s); }
   { OpScope op_("warp", s); k::warp(mode, tcur[0], 1, h, w, filled_[1], nullptr, 1, warped_, pad_, s); }
   { OpScope op_("average", s); k::average(tcur[1], warped_, aR, n, s); }
+  }
 
   if (!dir.empty())
-    for (int e = 0; e < 2; ++e) {
+    for (int e = 0; e < eyes_; ++e) {
       std::string tag = t + "_" + std::to_string(e);
-      dump_dev(dir, "dfill" + tag, "f4", {h, w}, filled_[e].p, 4, s);
+      if (eyes_ == 2) dump_dev(dir, "dfill" + tag, "f4", {h, w}, filled_[e].p, 4, s);
       dump_dev(dir, "tema" + tag, "f4", {h, w}, tcur[e], 4, s);
       dump_dev(dir, "alpha" + tag, "f4", {h, w}, e ? aR : aL, 4, s);
     }
@@ -326,8 +357,10 @@ void Pipeline::post(const Geometry& g) {
 // ------------------------------------------------------------------ frame
 const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   const int W = W_, H = H_;
-  size_t row = (size_t)2 * W * 3, bytes = row * H;
-  Mat L = frame.colRange(0, W), R = frame.colRange(W, 2 * W);
+  size_t row = (size_t)eyes_ * W * 3, bytes = row * H;
+  if (frame.cols != eyes_ * W || frame.rows != H || frame.type() != CV_8UC3)
+    throw std::runtime_error("process: frame size or type differs from the first frame");
+  Mat L = frame.colRange(0, W), R = eyes_ == 2 ? frame.colRange(W, 2 * W) : Mat();
   ++frames_;
   auto geo_future = worker_->submit([&] { return geometry(L, R); });
   {
@@ -337,10 +370,10 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   }
   {
     Timer::Scope t(timer_, "seg.preprocess", false);
-    for (int e = 0; e < 2; ++e)
-      seg_.preprocess(*in_, e, frame_.p + (size_t)e * W * 3, 2 * W * 3, frame_.p, frame_.n, main_);
+    for (int e = 0; e < eyes_; ++e)
+      seg_.preprocess(*in_, e, frame_.p + (size_t)e * W * 3, (int)row, frame_.p, frame_.n, main_);
   }
-  for (int e = 0; e < 2; ++e) seg_.person(*in_, e, *seg_out_, main_, timer_);
+  for (int e = 0; e < eyes_; ++e) seg_.person(*in_, e, *seg_out_, main_, timer_);
   ev_seg_done_.record(main_);
 
   Geometry g;
@@ -366,9 +399,9 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
     const char* eye[2] = {"_0", "_1"};
     const Mat* gm[2] = {&g.gL, &g.gR};
     const Mat* dm[2] = {&g.dL, &g.dR};
-    for (int e = 0; e < 2; ++e) {
+    for (int e = 0; e < eyes_; ++e) {
       write_bin(dir, "gray" + t + eye[e], "u1", {ws_.h, ws_.w}, gm[e]->data, n_);
-      write_bin(dir, "disp" + t + eye[e], "f4", {ws_.h, ws_.w}, dm[e]->data, n_ * 4);
+      if (eyes_ == 2) write_bin(dir, "disp" + t + eye[e], "f4", {ws_.h, ws_.w}, dm[e]->data, n_ * 4);
       if (g.has_flow)
         for (int i = 0; i < 2; ++i)
           write_bin(dir, std::string(i ? "ff" : "fb") + t + eye[e], "f4", {ws_.h, ws_.w, 2}, g.flow[2 * e + i].data,
@@ -393,7 +426,7 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   {
     Timer::Scope t(timer_, "gpu.compose+d2h", true);
     if (pip_from_frame_) pip_.src = frame_.p;
-    { OpScope op_("compose", main_); k::compose(seg_.mode, frame_, bg_, alpha_, apad_, apitch_, dst, H, W, ws_.h, ws_.w, pip_, main_); }
+    { OpScope op_("compose", main_); k::compose(seg_.mode, frame_, bg_, alpha_, apad_, apitch_, dst, H, W, ws_.h, ws_.w, pip_, main_, eyes_); }
     if (pip_.on && !pip_from_frame_) pip_.rgba_ready = 1;
     if (sink)
       sink->end(dst, main_);
@@ -403,7 +436,7 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   }
   if (sink) return nullptr;
   if (!dir.empty())
-    write_bin(dir, "out_" + std::to_string(frames_ - 1), "u1", {H, 2 * W, 3}, out_pin_.p, bytes);
+    write_bin(dir, "out_" + std::to_string(frames_ - 1), "u1", {H, eyes_ * W, 3}, out_pin_.p, bytes);
   return out_pin_.p;
 }
 
@@ -412,7 +445,7 @@ void Pipeline::dump_outputs(const std::string& dir, int t) {
   char tag[16];
   std::snprintf(tag, sizeof tag, "_%04d", t);
   const char* eye[2] = {"L", "R"};
-  for (int e = 0; e < 2; ++e) {
+  for (int e = 0; e < eyes_; ++e) {
     dump_dev(dir, std::string("a") + eye[e] + tag, "f4", {h, w}, alpha_.p + (size_t)e * n_, 4, main_);
     dump_dev(dir, std::string("p") + eye[e] + tag, "f4", {h, w}, seg_out_->prob[e].p, 4, main_);
     dump_dev(dir, std::string("h") + eye[e] + tag, "u1", {h, w}, seg_out_->hard[e].p, 1, main_);

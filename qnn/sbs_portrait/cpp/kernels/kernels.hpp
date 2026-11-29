@@ -84,8 +84,9 @@ struct Pip {
   int wp;
   int rgba_ready;           // rgba already holds the source (a static icon is converted once)
 };
-// alpha: (2, h, w); apad: (2, h, apitch) float work buffer for TEX_LINEAR (apitch multiple of 128)
+// alpha: (eyes, h, w); apad: (eyes, h, apitch) float work buffer for TEX_LINEAR (apitch multiple of 128)
+// eyes: 2 = side-by-side frame (H, 2 W, 3), 1 = mono frame (H, W, 3; W a multiple of 4, no PiP)
 void compose(Mode mode, const uint8_t* frame, const uint8_t* bg, const float* alpha, float* apad, int apitch,
-             uint8_t* out, int H, int W, int h, int w, const Pip& pip, cudaStream_t s);
+             uint8_t* out, int H, int W, int h, int w, const Pip& pip, cudaStream_t s, int eyes = 2);
 
 }  // namespace k

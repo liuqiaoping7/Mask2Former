@@ -14,12 +14,23 @@ find_package(OpenCV 5.1 REQUIRED COMPONENTS core imgproc imgcodecs geometry feat
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
 
-add_executable(sbs_portrait
-  src/main.cpp src/pipeline.cpp src/segmenter.cpp src/trt_chain.cpp
+add_library(sbs_pipeline STATIC
+  src/pipeline.cpp src/segmenter.cpp src/trt_chain.cpp
   kernels/resize.cu kernels/person.cu kernels/post.cu kernels/compose.cu)
-target_include_directories(sbs_portrait PRIVATE src kernels ${TRT_INCLUDE} ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(sbs_portrait PRIVATE ${OpenCV_LIBS} CUDA::cudart CUDA::nvml Threads::Threads
+set_target_properties(sbs_pipeline PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(sbs_pipeline PUBLIC src kernels ${TRT_INCLUDE} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(sbs_pipeline PUBLIC ${OpenCV_LIBS} CUDA::cudart Threads::Threads
   ${TRT_LIBDIR}/libnvinfer.so.10 ${TRT_LIBDIR}/libnvinfer_plugin.so.10)
+
+# C interface for hosts that load the pipeline at run time (dlopen), without CUDA / OpenCV headers
+add_library(sbs_vbg SHARED src/capi.cpp)
+target_link_libraries(sbs_vbg PRIVATE sbs_pipeline)
+set_target_properties(sbs_vbg PROPERTIES BUILD_RPATH ${TRT_LIBDIR} CXX_VISIBILITY_PRESET hidden)
+# keep the static libraries' symbols inside the shared object
+target_link_options(sbs_vbg PRIVATE -Wl,--exclude-libs,ALL)
+
+add_executable(sbs_portrait src/main.cpp)
+target_link_libraries(sbs_portrait PRIVATE sbs_pipeline CUDA::nvml)
 set_target_properties(sbs_portrait PROPERTIES BUILD_RPATH ${TRT_LIBDIR})
 
 # OpenGL / Vulkan presentation (headers and GLFW extracted by ../render/setup_deps.sh); optional

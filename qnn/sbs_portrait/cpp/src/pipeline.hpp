@@ -13,6 +13,9 @@ struct PipelineConfig {
   float soft_lo = 0.4f, soft_hi = 0.6f, gf_eps = 1e-4f, lam = 0.7f, gate = 0.5f, sigma = 10.0f;
   double bg_margin = 4.0, geo_late_ms = 5.0;
   int geo_threads = 4;
+  // false: mono input (H, W, 3) with a mono background; no disparity, disparity fill or stereo
+  // fusion (segmentation, flow-compensated EMA, guided filter and compositing only)
+  bool stereo = true;
   std::string pip;  // "", "frame" or the path of an SBS RGBA png
 };
 
@@ -23,12 +26,17 @@ struct Geometry {
 
 class Pipeline {
  public:
+  // frames are (H, eyes() * W, 3) BGR
   Pipeline(Segmenter& seg, const cv::Mat& first_frame, const cv::Mat& bg_sbs, Timer* timer, const PipelineConfig& cfg);
   ~Pipeline();
   // returns the composited SBS frame (H, 2W, 3) in a reused pinned buffer; with a sink the frame
   // stays on the GPU (written into the sink's buffer) and the result is nullptr
   const uint8_t* process(const cv::Mat& frame, FrameSink* sink = nullptr);
   bool sink_closed() const { return sink_closed_; }
+  // drop the temporal state (previous gray, EMA, person disparity): call between frames when the
+  // source jumps (a looped file restarting, an input switch)
+  void reset();
+  int eyes() const { return eyes_; }
   int W() const { return W_; }
   int H() const { return H_; }
   geo::Work work() const { return ws_; }
@@ -49,6 +57,7 @@ class Pipeline {
   Segmenter& seg_;
   Timer* timer_;
   PipelineConfig cfg_;
+  int eyes_ = 2;
   int W_, H_, n_;  // eye size, work pixels
   geo::Work ws_;
   geo::Params prm_;

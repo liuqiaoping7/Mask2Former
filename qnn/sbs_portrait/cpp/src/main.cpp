@@ -21,8 +21,8 @@ namespace {
 
 struct Args {
   std::string frames, sets, sizes, bg, out, assets, kernel = "cuda", pip, key_frames = "0,75,149", stage_dir;
-  int max_frames = 150, skip = 5, stage_frames = 0, geo_threads = 4;
-  bool profile = false, dump = false, op_times = false;
+  int max_frames = 150, skip = 5, stage_frames = 0, geo_threads = 4, reset_at = -1;
+  bool profile = false, dump = false, op_times = false, mono = false;
   // --render: present the result with OpenGL / Vulkan instead of downloading it
   std::string render, present = "zerocopy", queue = "block", window;
   int slots = 3, vsync = 1, render_check = 0;
@@ -124,6 +124,7 @@ std::string run_sequence(Segmenter& seg, const Args& a, const std::vector<std::s
   for (size_t t = 0; t < files.size(); ++t) {
     if (t) timer.new_frame();
     seg.set_dump((int)t < a.stage_frames ? a.stage_dir : "", (int)t);
+    if ((int)t == a.reset_at) pipe.reset();
     double t0 = now_ms();
     cv::Mat frame;
     {
@@ -142,7 +143,7 @@ std::string run_sequence(Segmenter& seg, const Args& a, const std::vector<std::s
       if (res && std::stoi(k) == (int)t) {
         char name[32];
         std::snprintf(name, sizeof name, "/key_%04zu.png", t);
-        cv::imwrite(out + name, cv::Mat(pipe.H(), 2 * pipe.W(), CV_8UC3, (void*)res));
+        cv::imwrite(out + name, cv::Mat(pipe.H(), pipe.eyes() * pipe.W(), CV_8UC3, (void*)res));
       }
   }
   seg.set_dump("", 0);
@@ -266,10 +267,13 @@ int main(int argc, char** argv) try {
     else if (k == "--window") a.window = val();
     else if (k == "--render-check") a.render_check = std::stoi(val());
     else if (k == "--validate") a.validate = true;
+    else if (k == "--mono") a.mono = true;  // frames and background are single views
+    else if (k == "--reset-at") a.reset_at = std::stoi(val());
     else throw std::runtime_error("unknown argument " + k);
   }
   if ((a.frames.empty() == a.sets.empty()) || a.bg.empty() || a.out.empty() || a.assets.empty())
     throw std::runtime_error("need --assets, --bg, --out and one of --frames DIR | --sets DIR --sizes WxH,...");
+  if (a.mono && !a.render.empty()) throw std::runtime_error("--render shows side-by-side frames only");
   if (!a.render.empty() && a.frames.empty()) throw std::runtime_error("--render needs --frames (one size)");
 #ifndef SBS_RENDER
   if (!a.render.empty()) throw std::runtime_error("built without rendering support (see render/setup_deps.sh)");
@@ -286,6 +290,7 @@ int main(int argc, char** argv) try {
   if (bg.empty()) throw std::runtime_error("cannot read " + a.bg);
   PipelineConfig cfg;
   cfg.geo_threads = a.geo_threads;
+  cfg.stereo = !a.mono;
   cfg.pip = a.pip == "icon" ? assets.icon : a.pip;
 
   std::vector<std::string> seqs = a.sets.empty() ? std::vector<std::string>{""} : split(a.sizes);
