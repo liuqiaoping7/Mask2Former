@@ -23,6 +23,7 @@ struct Args {
   std::string frames, sets, sizes, bg, out, assets, kernel = "cuda", pip, key_frames = "0,75,149", stage_dir;
   int max_frames = 150, skip = 5, stage_frames = 0, geo_threads = 4, reset_at = -1;
   bool profile = false, dump = false, op_times = false, mono = false;
+  std::string geometry = "gpu";
   // --render: present the result with OpenGL / Vulkan instead of downloading it
   std::string render, present = "zerocopy", queue = "block", window;
   int slots = 3, vsync = 1, render_check = 0;
@@ -157,7 +158,7 @@ std::string run_sequence(Segmenter& seg, const Args& a, const std::vector<std::s
     << "], \"work_wh\": [" << pipe.work().w << ", " << pipe.work().h << "], \"model_input_hw\": ["
     << pipe.model_input_hw().first << ", " << pipe.model_input_hw().second << "], \"padded_hw\": ["
     << pipe.padded_hw().first << ", " << pipe.padded_hw().second << "], \"geo_parallel\": "
-    << (pipe.geo_parallel() ? "true" : "false") << ", \"person_disp\": " << pipe.init_person_disp()
+    << (pipe.geo_parallel() ? "true" : "false") << ", \"geo_gpu\": " << (pipe.geo_on_gpu() ? "true" : "false") << ", \"person_disp\": " << pipe.init_person_disp()
     << ", \"bg_shift\": " << pipe.bg_shift() << ", \"e2e_ms\": {\"median\": " << median(fm) << ", \"mean\": " << mean
     << ", \"p95\": " << pct(fm, 95) << ", \"first\": " << ms[0] << "}, \"modules_ms\": {";
   bool comma = false;
@@ -254,6 +255,7 @@ int main(int argc, char** argv) try {
     else if (k == "--skip") a.skip = std::stoi(val());
     else if (k == "--key-frames") a.key_frames = val();
     else if (k == "--geo-threads") a.geo_threads = std::stoi(val());
+    else if (k == "--geometry") a.geometry = val();  // gpu (default) | cpu
     else if (k == "--stage-dir") a.stage_dir = val();
     else if (k == "--stage-frames") a.stage_frames = std::stoi(val());
     else if (k == "--profile") a.profile = true;
@@ -290,6 +292,8 @@ int main(int argc, char** argv) try {
   if (bg.empty()) throw std::runtime_error("cannot read " + a.bg);
   PipelineConfig cfg;
   cfg.geo_threads = a.geo_threads;
+  if (a.geometry != "gpu" && a.geometry != "cpu") throw std::runtime_error("--geometry must be gpu or cpu");
+  cfg.gpu_geometry = a.geometry == "gpu";
   cfg.stereo = !a.mono;
   cfg.pip = a.pip == "icon" ? assets.icon : a.pip;
 

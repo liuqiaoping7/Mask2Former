@@ -15,6 +15,16 @@ enum Mode { GLOBAL = 0, TEX_POINT = 1, TEX_LINEAR = 2 };
 
 void clear_textures();  // drop all cached texture objects / arrays (call when buffers are freed)
 
+// ---------------------------------------------------------------- NV12 <-> packed BGR (color.cu)
+struct Nv12 {  // device planes of a video frame (decoder output / encoder input)
+  uint8_t* y;
+  int y_pitch;
+  uint8_t* uv;
+  int uv_pitch;
+};
+void nv12_to_bgr(const Nv12& in, uint8_t* bgr, int H, int W, cudaStream_t s);
+void bgr_to_nv12(const uint8_t* bgr, int H, int W, const Nv12& out, cudaStream_t s);
+
 // ---------------------------------------------------------------- model-input resize (resize.cu)
 struct Taps {      // per output index: K source indices and weights (device pointers)
   const int* i;
@@ -32,6 +42,20 @@ void resize_taps(Mode mode, const uint8_t* eye, int row, const uint8_t* frame, s
 // rgba: (h, wp, 4) work buffer, wp a multiple of 128
 void resize_linear(const uint8_t* eye, int row, int h, int w, uint8_t* rgba, int wp, LinTaps x, LinTaps y, int M,
                    int nh, int nw, int Hp, int Wp, const float mean[3], const float std_[3], float* out, cudaStream_t s);
+
+// ---------------------------------------------------------------- GPU geometry (geometry.cu)
+// BGR view (rows `row` bytes apart) -> (h, w) gray, area downscale; Kx / Ky taps per output index
+void gray_area(const uint8_t* bgr, int row, Taps x, int Kx, Taps y, int Ky, uint8_t* out, int h, int w,
+               cudaStream_t s);
+// optical-flow engine output (pitched int16 pairs, S10.5) -> (h, w, 2) float
+void s105_to_float2(const uint8_t* in, int pitch, float* out, int h, int w, cudaStream_t s);
+// sign * flow.x (one vector per g x g cell) as per-pixel disparity, NaN outside [lo, hi)
+void disparity_of_flow(const uint8_t* in, int pitch, int g, float sign, float lo, float hi, float* out, int h, int w,
+                       cudaStream_t s);
+// median of the valid values in a 3x3 window, NaN when fewer than 5 are valid
+void median3x3_valid(const float* in, float* out, int h, int w, cudaStream_t s);
+// left / right consistency: other is sampled at x + sign * d
+void lr_check(const float* d, const float* other, float sign, float* out, int h, int w, cudaStream_t s);
 
 // ---------------------------------------------------------------- person post-processing (person.cu)
 // logits (Q, C) -> softmax; wp = p(person), wd = 1 - p(void), sk = score * keep, flag = keep && label == person

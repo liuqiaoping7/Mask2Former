@@ -1,11 +1,13 @@
 // The production pipeline (pipeline.SBSPortraitPipeline, mode "opt" + gpu_post.GPUPost):
-//   CPU worker: downscale, SGBM disparity, DIS flows, upload on its own stream
+//   Geometry (downscale, disparity, flows): on the GPU (gpu_geometry.hpp), or on CPU worker threads
+//   with OpenCV (the reference, as in Python); either way on its own stream, beside the segmentation
 //   GPU: segmentation, flow validity, disparity fill, soft / guided / EMA / fusion, compositing
 #pragma once
 #include <memory>
 #include <opencv2/core.hpp>
 #include <string>
 #include "geometry.hpp"
+#include "gpu_geometry.hpp"
 #include "segmenter.hpp"
 #include "sink.hpp"
 
@@ -17,6 +19,9 @@ struct PipelineConfig {
   // fusion (segmentation, flow-compensated EMA, guided filter and compositing only)
   bool stereo = true;
   std::string pip;  // "", "frame" or the path of an SBS RGBA png
+  // downscale / disparity / flows on the GPU (gpu_geometry.hpp). false, or no optical-flow engine:
+  // OpenCV on CPU threads, the reference implementation
+  bool gpu_geometry = true;
 };
 
 struct Geometry {
@@ -32,6 +37,8 @@ class Pipeline {
   // returns the composited SBS frame (H, 2W, 3) in a reused pinned buffer; with a sink the frame
   // stays on the GPU (written into the sink's buffer) and the result is nullptr
   const uint8_t* process(const cv::Mat& frame, FrameSink* sink = nullptr);
+  // the same for a frame already in device memory; it stays there (only the CPU geometry downloads it)
+  const uint8_t* process_nv12(const k::Nv12& frame, FrameSink* sink);
   bool sink_closed() const { return sink_closed_; }
   // drop the temporal state (previous gray, EMA, person disparity): call between frames when the
   // source jumps (a looped file restarting, an input switch)
@@ -42,6 +49,7 @@ class Pipeline {
   geo::Work work() const { return ws_; }
   geo::Params params() const { return prm_; }
   bool geo_parallel() const { return geo_par_; }
+  bool geo_on_gpu() const { return ggeo_ != nullptr; }
   double init_person_disp() const { return init_person_disp_; }
   double bg_shift() const { return bg_shift_; }
   std::pair<int, int> model_input_hw() const { return {in_->nh, in_->nw}; }
@@ -49,9 +57,11 @@ class Pipeline {
   void dump_outputs(const std::string& dir, int t);  // final aL/aR/pL/pR/hL/hR (not timed)
 
  private:
+  // frame: host BGR view; uploaded: frame_ (device) already holds it
+  const uint8_t* run(const cv::Mat& frame, bool uploaded, FrameSink* sink);
   Geometry geometry(const cv::Mat& L, const cv::Mat& R);
   void upload_geometry(const Geometry& g);
-  void post(const Geometry& g);
+  void post(bool has_flow);
   void dilate_band(const uint8_t* hard, const float* prob, uint8_t* band);
 
   Segmenter& seg_;
@@ -68,12 +78,15 @@ class Pipeline {
   bool geo_par_ = false;
   double late_ema_ = 0, init_person_disp_ = 0, bg_shift_ = 0;
   float person_disp_ = 0;
+  std::pair<int, int> range_{0, 0};  // (min_disp, num_disp) of the input pair
   int frames_ = 0;
   bool sink_closed_ = false;
 
   std::unique_ptr<Input> in_;
   std::unique_ptr<PersonOut> seg_out_;
   Stream main_, up_;
+  Event ev_frame_{false};  // the frame is in device memory
+  std::unique_ptr<GpuGeometry> ggeo_;
   Event ev_up_, ev_seg_done_{true}, ev_now_{true};
 
   // frame / output

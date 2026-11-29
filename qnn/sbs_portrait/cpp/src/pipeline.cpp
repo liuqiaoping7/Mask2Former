@@ -1,5 +1,6 @@
 #include "pipeline.hpp"
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <opencv2/imgcodecs.hpp>
 
@@ -68,6 +69,7 @@ Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Ti
   Mat R0 = first_frame.colRange(W, 2 * W);
   Mat gL0 = gray(down(L0, ws)), gR0 = gray(down(R0, ws));
   auto range = geo::disparity_range(gL0, gR0);
+  range_ = range;
   stereo_ = std::make_unique<geo::Stereo>(range.first, range.second);
   if (cfg_.geo_threads > 1) {  // thread-private matchers
     stereo_r_ = std::make_unique<geo::Stereo>(range.first, range.second);
@@ -97,6 +99,14 @@ Pipeline::Pipeline(Segmenter& seg, const Mat& first_frame, const Mat& bg_sbs, Ti
     cv::hconcat(bgL, bgR, both);
     CU(cudaMemcpy(bg_.p, both.data, frame_bytes, cudaMemcpyHostToDevice));
   }
+  }
+
+  if (cfg_.gpu_geometry) {
+    try {
+      ggeo_ = std::make_unique<GpuGeometry>(eyes_, W, H, w, h, range_.first, range_.second);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "GPU geometry unavailable, using the CPU: %s\n", e.what());
+    }
   }
 
   // GPU post-processing buffers
@@ -191,6 +201,7 @@ Pipeline::~Pipeline() {
 
 void Pipeline::reset() {
   for (auto& g : prev_gray_) g.release();
+  if (ggeo_) ggeo_->reset();
   have_prev_ = false;
   have_ema_[0] = have_ema_[1] = false;
   ema_cur_[0] = ema_cur_[1] = 0;
@@ -271,7 +282,7 @@ void Pipeline::dilate_band(const uint8_t* hard, const float* prob, uint8_t* band
   { OpScope op_("dilate_ellipse", main_); k::dilate_ellipse(tmp8_, dh_, half_w_, ell_r_, band, ws_.h, ws_.w, main_); }
 }
 
-void Pipeline::post(const Geometry& g) {
+void Pipeline::post(bool has_flow) {
   const int w = ws_.w, h = ws_.h, n = n_;
   const k::Mode mode = seg_.mode;
   cudaStream_t s = main_;
@@ -280,7 +291,7 @@ void Pipeline::post(const Geometry& g) {
   PersonOut& o = *seg_out_;
 
   for (int e = 0; e < eyes_; ++e) { OpScope op_("u8_to_f32", s); k::u8_to_f32(gray_[e], g_[e][cur_], n, s); }
-  bool flows = g.has_flow && have_prev_;
+  bool flows = has_flow && have_prev_;
   if (flows)
     for (int e = 0; e < eyes_; ++e) {  // fw-bw consistency + photometric check
       const float *fb = flow_dev_[2 * e], *ff = flow_dev_[2 * e + 1];
@@ -294,6 +305,13 @@ void Pipeline::post(const Geometry& g) {
       }
     }
   have_prev_ = true;
+
+  if (!dir.empty() && ggeo_)  // the CPU path dumps its geometry from host memory (run())
+    for (int e = 0; e < eyes_; ++e) {
+      std::string tag = t + "_" + std::to_string(e);
+      if (eyes_ == 2) dump_dev(dir, "disp" + tag, "f4", {h, w}, disp_[e].p, 4, s);
+      if (flows) dump_dev(dir, "fb" + tag, "f4", {h, w, 2}, flow_dev_[2 * e].p, 4, s);
+    }
 
   // disparity fill: person disparity inside the dilated person band, median disparity elsewhere
   if (eyes_ == 2) {
@@ -356,17 +374,52 @@ void Pipeline::post(const Geometry& g) {
 
 // ------------------------------------------------------------------ frame
 const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
+  if (frame.cols != eyes_ * W_ || frame.rows != H_ || frame.type() != CV_8UC3)
+    throw std::runtime_error("process: frame size or type differs from the first frame");
+  return run(frame, false, sink);
+}
+
+const uint8_t* Pipeline::process_nv12(const k::Nv12& in, FrameSink* sink) {
+  const size_t bytes = (size_t)eyes_ * W_ * 3 * H_;
+  if (ggeo_) {  // nothing is needed on the host
+    k::nv12_to_bgr(in, frame_.p, H_, eyes_ * W_, main_);
+    return run(Mat(), true, sink);
+  }
+  {
+    Timer::Scope t(timer_, "gpu.nv12_to_host", true);
+    k::nv12_to_bgr(in, frame_.p, H_, eyes_ * W_, main_);
+    CU(cudaMemcpyAsync(frame_pin_.p, frame_.p, bytes, cudaMemcpyDeviceToHost, main_));
+    CU(cudaStreamSynchronize(main_));
+  }
+  return run(Mat(H_, eyes_ * W_, CV_8UC3, frame_pin_.p), true, sink);
+}
+
+const uint8_t* Pipeline::run(const Mat& frame, bool uploaded, FrameSink* sink) {
   const int W = W_, H = H_;
   size_t row = (size_t)eyes_ * W * 3, bytes = row * H;
-  if (frame.cols != eyes_ * W || frame.rows != H || frame.type() != CV_8UC3)
-    throw std::runtime_error("process: frame size or type differs from the first frame");
-  Mat L = frame.colRange(0, W), R = eyes_ == 2 ? frame.colRange(W, 2 * W) : Mat();
   ++frames_;
-  auto geo_future = worker_->submit([&] { return geometry(L, R); });
-  {
+  Mat L, R;
+  std::future<Geometry> geo_future;
+  if (!ggeo_) {
+    L = frame.colRange(0, W);
+    if (eyes_ == 2) R = frame.colRange(W, 2 * W);
+    geo_future = worker_->submit([this, L, R] { return geometry(L, R); });
+  }
+  if (!uploaded) {
     Timer::Scope t(timer_, "gpu.upload_frame", false);
     for (int y = 0; y < H; ++y) std::memcpy(frame_pin_.p + y * row, frame.ptr(y), row);
     CU(cudaMemcpyAsync(frame_.p, frame_pin_.p, bytes, cudaMemcpyHostToDevice, main_));
+  }
+  bool has_flow = false;
+  if (ggeo_) {  // on the upload stream, in parallel with the segmentation
+    Timer::Scope t(timer_, "geo.gpu", true);
+    ev_frame_.record(main_);
+    ev_frame_.wait_in(up_);
+    uint8_t* gray[2] = {gray_[0].p, gray_[1].p};
+    float* disp[2] = {disp_[0].p, disp_[1].p};
+    float* flow[4] = {flow_dev_[0].p, flow_dev_[1].p, flow_dev_[2].p, flow_dev_[3].p};
+    has_flow = ggeo_->run(frame_.p, (int)row, gray, disp, flow, up_);
+    ev_up_.record(up_);
   }
   {
     Timer::Scope t(timer_, "seg.preprocess", false);
@@ -377,9 +430,10 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   ev_seg_done_.record(main_);
 
   Geometry g;
-  {
+  if (!ggeo_) {
     Timer::Scope t(timer_, "geo.wait", false);
     g = geo_future.get();
+    has_flow = g.has_flow;
     double late_ms = 0;
     if (cfg_.geo_threads > 1 && !geo_par_ && cudaEventQuery(ev_seg_done_.e) == cudaSuccess) {
       // the stream is idle: an event recorded now completes at once, its distance to seg_done is
@@ -394,7 +448,7 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
     if (cfg_.geo_threads > 1 && !geo_par_ && late_ema_ > cfg_.geo_late_ms) geo_par_ = true;
   }
   const std::string& dir = seg_.stage_dir();
-  if (!dir.empty()) {
+  if (!dir.empty() && !ggeo_) {
     std::string t = "_" + std::to_string(frames_ - 1);
     const char* eye[2] = {"_0", "_1"};
     const Mat* gm[2] = {&g.gL, &g.gR};
@@ -411,7 +465,7 @@ const uint8_t* Pipeline::process(const Mat& frame, FrameSink* sink) {
   {
     Timer::Scope t(timer_, "gpu.post", true);
     ev_up_.wait_in(main_);  // uploads ran on up_ while the GPU was segmenting
-    post(g);
+    post(has_flow);
   }
   uint8_t* dst = out_.p;
   if (sink) {  // blocks while every slot is waiting to be rendered (queue policy "block")

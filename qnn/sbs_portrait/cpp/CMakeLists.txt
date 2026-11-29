@@ -13,13 +13,20 @@ set(CMAKE_CUDA_ARCHITECTURES 89)
 find_package(OpenCV 5.1 REQUIRED COMPONENTS core imgproc imgcodecs geometry features stereo video)
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
+# optical flow SDK headers (build_deps.sh); the library itself ships with the driver
+set(NVOF_INCLUDE "$ENV{HOME}/data/sbs/cpp/nvof" CACHE PATH "NVIDIA optical flow headers")
+if(NOT EXISTS ${NVOF_INCLUDE}/nvOpticalFlowCuda.h)
+  message(FATAL_ERROR "no nvOpticalFlowCuda.h in ${NVOF_INCLUDE} (git@github.com:NVIDIA/NVIDIAOpticalFlowSDK)")
+endif()
 
 add_library(sbs_pipeline STATIC
   src/pipeline.cpp src/segmenter.cpp src/trt_chain.cpp
-  kernels/resize.cu kernels/person.cu kernels/post.cu kernels/compose.cu)
+  kernels/resize.cu kernels/person.cu kernels/post.cu kernels/compose.cu
+  kernels/color.cu kernels/geometry.cu src/gpu_geometry.cpp)
 set_target_properties(sbs_pipeline PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(sbs_pipeline PUBLIC src kernels ${TRT_INCLUDE} ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(sbs_pipeline PUBLIC ${OpenCV_LIBS} CUDA::cudart Threads::Threads
+target_include_directories(sbs_pipeline PRIVATE ${NVOF_INCLUDE} ${CUDAToolkit_INCLUDE_DIRS})
+target_link_libraries(sbs_pipeline PUBLIC ${OpenCV_LIBS} CUDA::cudart CUDA::cuda_driver Threads::Threads ${CMAKE_DL_LIBS}
   ${TRT_LIBDIR}/libnvinfer.so.10 ${TRT_LIBDIR}/libnvinfer_plugin.so.10)
 
 # C interface for hosts that load the pipeline at run time (dlopen), without CUDA / OpenCV headers

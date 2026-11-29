@@ -12,6 +12,7 @@ mkdir -p "$DEPS" && cd "$DEPS"
 venv/bin/pip install -q cmake ninja
 export PATH=$DEPS/venv/bin:$CUDA/bin:/usr/bin:/bin
 [ -d opencv ] || git clone --depth 1 -b 5.1.0 git@github.com:opencv/opencv.git </dev/null
+[ -d nvof ] || git clone --depth 1 git@github.com:NVIDIA/NVIDIAOpticalFlowSDK.git nvof </dev/null
 if [ ! -d opencv-install ]; then
   cmake -S opencv -B opencv-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS/opencv-install" \
     -DBUILD_LIST=core,imgproc,imgcodecs,geometry,features,flann,stereo,video \
