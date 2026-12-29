@@ -2,7 +2,8 @@
 
   python prof/batch_mr_spike.py [--profiles exact] [--out results/mr/batch]
 
-For each padded model-input size of the test resolutions (official / aligned / native policies)
+With --profiles 1080p only the 768x1344 case is measured.
+For each supported padded model-input size of the test resolutions (official / aligned / native policies)
 the three engines (backbone -> pixel decoder -> decoder) run on the real left / right eyes:
   b1  chain(L); chain(R)     -- what the pipeline does
   b2  chain(stack(L, R))     -- batch-2 engines (same profiles, built on first use)
@@ -24,6 +25,7 @@ from detectron2.structures import ImageList  # noqa: E402
 
 from pipeline import split_sbs  # noqa: E402
 from seg import PersonSegmenter  # noqa: E402
+import trt_common as tc  # noqa: E402
 
 SIZES = [(768, 1344), (800, 1344), (800, 1184), (800, 1088), (768, 1152), (736, 1280), (544, 960), (512, 704),
          (480, 864), (480, 640)]
@@ -63,12 +65,20 @@ def main():
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--out", default="results/mr/batch")
     a = ap.parse_args()
+    if a.iters < 1:
+        ap.error("--iters must be positive")
+    frame = cv2.imread(a.frame)
+    if frame is None or frame.shape[1] % 2:
+        ap.error("expected a readable SBS frame with even width")
     s1, s2 = load(a.profiles, 1), load(a.profiles, 2)
     m = s1.model
-    L, R = split_sbs(cv2.imread(a.frame))
+    L, R = split_sbs(frame)
     torch.cuda.set_stream(s1.stream)
     res = {}
     for hp, wp in SIZES:
+        if not any(h0 <= hp <= h1 and w0 <= wp <= w1
+                   for (h0, w0), _, (h1, w1) in tc.profile_list(a.profiles)):
+            continue
         xs = []
         for eye in (L, R):
             im = cv2.resize(eye, (wp, hp), interpolation=cv2.INTER_AREA)
@@ -87,6 +97,8 @@ def main():
                 if i >= 5:
                     t1.append([sum(e[k].elapsed_time(e[k + 1]) for e in e1) for k in range(3)])
                     t2.append([e2[k].elapsed_time(e2[k + 1]) for k in range(3)])
+        # Per-pair totals complement the historical sum of stage medians.
+        totals = {key: np.sum(samples, axis=1) for key, samples in (("b1", t1), ("b2", t2))}
         t1, t2 = np.median(np.array(t1), 0), np.median(np.array(t2), 0)
         m1 = torch.cat([o["pred_masks"] for o in o1]).float()
         m2 = o2["pred_masks"].float()
@@ -96,6 +108,8 @@ def main():
              "act_mem_mb": {"b1": act_mem(s1, 1, hp, wp), "b2": act_mem(s2, 2, hp, wp)},
              "mask_sign_agree": float(((m1 >= 0) == (m2 >= 0)).float().mean()),
              "mask_rel": float((m1 - m2).norm() / m1.norm())}
+        r["pair_ms"] = {key: {"p50": float(np.median(ms)), "p95": float(np.percentile(ms, 95))}
+                        for key, ms in totals.items()}
         res[f"{hp}x{wp}"] = r
         print(hp, wp, json.dumps({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()}), flush=True)
     os.makedirs(a.out, exist_ok=True)

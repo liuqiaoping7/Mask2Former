@@ -220,6 +220,7 @@ def main():
     ap.add_argument("--trt-arena", type=int, default=1, help="1: TRTChain arena, 0: per-engine buffers + pool")
     ap.add_argument("--fp16-features", type=int, default=1, help="FP16 backbone -> pixel decoder tensors")
     ap.add_argument("--profiles", default="exact", help="trt_common.PROFILE_SETS name")
+    ap.add_argument("--batch-eyes", action="store_true", help="one batch-2 TensorRT call for both eyes")
     ap.add_argument("--person-kernel", default="cuda", choices=("cuda", "triton"))
     ap.add_argument("--post-kernels", default="triton", choices=("triton", "torch"))
     ap.add_argument("--no-preview", action="store_true", help="no preview.mp4 (comparison with cpp/)")
@@ -244,7 +245,8 @@ def main():
                                    size_policy=args.size_policy, profiles=args.profiles, pip=pip_source(args.pip),
                                    compose_kernel=args.compose_kernel, msda_plugin=args.msda_plugin,
                                    trt_arena=bool(args.trt_arena), fp16_features=bool(args.fp16_features),
-                                   person_kernel=args.person_kernel, post_kernels=args.post_kernels)
+                                   person_kernel=args.person_kernel, post_kernels=args.post_kernels,
+                                   batch_eyes=args.batch_eyes)
 
     if args.render:
         assert args.mode == "opt", "--render needs the GPU compositor"
@@ -256,6 +258,7 @@ def main():
         stats = run_sequence(pipe, files, args.out, timer, mon, args.dump, keys, args.skip, not args.no_preview)
     mon.stop()
     stats.update({"init_s": init_s, "mode": args.mode, "size_policy": args.size_policy, "profiles": args.profiles,
+                  "opencv_threads": cv2.getNumThreads(), "batch_eyes": args.batch_eyes, "skip": args.skip, "preview": not (args.no_preview or args.render),
                   "person_kernel": args.person_kernel, "post_kernels": args.post_kernels,
                   "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024})
     with open(os.path.join(args.out, "stats.json"), "w") as fp:

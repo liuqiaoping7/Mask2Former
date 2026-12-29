@@ -96,11 +96,12 @@ class SBSPortraitPipeline:
                  work_pixels=WORK_PIXELS, soft=(0.4, 0.6), gf_eps=1e-4, lam=0.7, gate=0.5, bg_margin=4.0,
                  mode="opt", seg=None, size_policy="official", profiles="exact", geo_threads=4,
                  pip=None, compose_kernel="triton", geo_late_ms=5.0, msda_plugin="builtin", trt_arena=True,
-                 fp16_features=True, timer=None, person_kernel="cuda", post_kernels="triton"):
+                 fp16_features=True, timer=None, person_kernel="cuda", post_kernels="triton", batch_eyes=False):
         """mode: "opt" -- the optimized pipeline (TensorRT engines with dynamic-shape profiles,
         GPU pre / post-processing, CPU geometry overlapped in a worker thread); "ref" -- the
         reference: PyTorch FP32 model, torch person post-processing, CPU (OpenCV / numpy)
         post-processing and compositing, no overlap.
+        batch_eyes: run both eyes in one TensorRT batch (opt only, supplied seg must match).
         seg: an existing PersonSegmenter to share between pipelines (several videos / sizes in one
         process: the engines are loaded once); otherwise one is created (size_policy, profiles).
         bg_margin: background depth margin in pixels of a 1920-wide eye (scaled to the eye).
@@ -137,12 +138,15 @@ class SBSPortraitPipeline:
         self.params = prm = work_params(ws)
         self.soft, self.gf = soft, (prm["gf_r"], gf_eps)
 
+        if batch_eyes and mode != "opt":
+            raise ValueError("batch_eyes requires opt mode")
+        self.batch_eyes = batch_eyes
         if seg is None:
             if mode == "opt":
                 seg = PersonSegmenter(config_file, weights, precision="fp16", backbone="trt", fast_decoder=True,
                                       pixel_decoder="trt", decoder="trt", profiles=profiles, size_policy=size_policy,
                                       msda_plugin=msda_plugin, trt_arena=trt_arena, fp16_features=fp16_features,
-                                      person_kernel=person_kernel)
+                                      person_kernel=person_kernel, batch=2 if batch_eyes else 1)
             else:
                 seg = PersonSegmenter(config_file, weights, precision="fp32", fused=False, size_policy=size_policy)
         self.seg = seg
@@ -210,6 +214,9 @@ class SBSPortraitPipeline:
         the official full-res semantic + panoptic post-processing followed by a downscale.
         """
         tm = self.timer if record else Timer()
+        if self.batch_eyes:
+            left, right = self.seg.person([L, R], self.ws, timer=tm, return_numpy=not gpu, pre=pre)
+            return [*left, *right]
         out = []
         for eye in (L, R):
             p = [pre[len(out) // 2]] if pre is not None else None
