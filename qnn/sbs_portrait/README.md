@@ -2,10 +2,12 @@
 
 双目 SBS（左 | 右，每眼 VGA～1080p 任意分辨率）视频逐眼做人像分割，与 SBS 立体虚拟背景逐眼融合，并评估连续帧下 mask 的时域稳定性与左右眼一致性。完整分析与结论见 QNN 仓库 `docs/Mask2Former-session.md`。
 
+**[RTX 4090 D 双目实测](results/mr/4090d/README.md)**。每眼 1080p，全程合批未带来稳定收益。固定分辨率的 Python 流水线可在 `run_pipeline.py` 加 `--geo-threads 6 --gpu-lr-check --trt-graph`，本机逐眼整帧 p50 从 48.55 降至 38.77 ms。仅比较模型时，`--batch-decoder --trt-graph` 为 29.52 ms/双眼。详见 [优化对照与复现](results/mr/4090d/optimization.md)。这些选项默认关闭，不影响 C++ 流水线。
+
 ## 依赖
 
 - detectron2、本仓库 Mask2Former（需编译 `mask2former/modeling/pixel_decoder/ops`）、opencv-python。
-- FFmpeg ≥ 7.1（解码 iPhone 空间视频 MV-HEVC），例如 `pip install imageio-ffmpeg` 自带的静态版。
+- FFmpeg ≥ 7.1（解码 iPhone 空间视频 MV-HEVC），用 `"$FFMPEG" -version` 检查实际版本，部分 imageio-ffmpeg wheel 只带 7.0.2。
 - 权重放到仓库根目录 `weights/`（默认 Swin-L COCO panoptic）：
   ```bash
   mkdir -p weights && cd weights
@@ -37,7 +39,7 @@ python sbs_portrait_bench.py --frames ~/data/sbs/portrait_0121 --bg ~/data/sbs/b
 - 输出：`metrics.md/json`（各配置指标与延迟）、`composite_*.mp4`、关键帧 SBS 合成图与 alpha、边界抖动热力图。
 - `--cache` 缓存逐帧分割结果（含分割耗时），调后处理时不必重复推理。
 - 默认逐眼推理（Swin-L 在 8 GB 显存上无法双眼 batch）；显存足够时加 `--batch-eyes`。
-- 各配置含义见 `sbs_portrait_bench.py` 文件头；`results/` 为当前提交在 RTX 4060 上的实测结果。
+- 各配置含义见 `sbs_portrait_bench.py` 文件头；早期 `results/` 记录使用 RTX 4060，4090 D 补测单列在 `results/mr/4090d/`。
 
 ## 生产流水线与优化测量
 
@@ -47,6 +49,15 @@ python sbs_portrait_bench.py --frames ~/data/sbs/portrait_0121 --bg ~/data/sbs/b
 - `run_pipeline.py`：端到端延迟、逐模块耗时（`--profile` 时 GPU 模块前后同步）、NVML 显存峰值、RSS 峰值；`--dump` 保存逐帧 alpha 供离线评估。
 - `eval_alpha.py`：离线计算 3D 质量指标，并与参考运行（基线）对比 alpha 误差和关键帧 PSNR。
 - `opt_step.sh <name>`：一次优化的标准测量流程，结果写入 `results/opt/<name>/`。
+
+固定尺寸的 1080p 双目视频可参考如下命令。六路几何适合 CPU 核数充足、GPU 分割快于 CPU 几何的机器。默认逐眼处理，`--batch-eyes` 将三个阶段全部合批，`--batch-decoder` 仅合批末级，两者互斥。首次使用会按需构建对应批量的引擎。CUDA Graph 和仅末级合批需要默认启用的共享 arena。
+
+```bash
+OPENCV_FOR_THREADS_NUM=6 OMP_NUM_THREADS=4 python run_pipeline.py \
+    --frames ~/data/sbs/portrait_0121 --bg results/bg_sbs_0045.jpg --out ~/data/sbs/fast \
+    --profiles 1080p --person-kernel triton --skip 20 --no-preview \
+    --geo-threads 6 --gpu-lr-check --trt-graph
+```
 
 ### 优化后的流水线（默认开启）
 

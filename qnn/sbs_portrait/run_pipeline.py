@@ -142,7 +142,7 @@ def run_sequence(pipe, files, out, timer, mon=None, dump=False, keys=(), skip=5,
     stats = {
         "commit": git_rev(), "frames": len(files), "profile_sync": timer.sync, "first_frame_unix": first_frame_unix,
         "eye_wh": [W, H], "work_wh": list(pipe.ws), "work_params": pipe.params,
-        "geo_parallel": bool(getattr(pipe, "geo_par", False)),
+        "geo_threads": pipe.geo_threads, "geo_parallel": bool(getattr(pipe, "geo_par", False)),
         "e2e_ms": {"median": float(np.median(fm)), "mean": float(fm.mean()), "p95": float(np.percentile(fm, 95)),
                    "std": float(fm.std()), "first": float(frame_ms[0])},
         "fps": float(1000.0 / np.median(fm)),
@@ -220,7 +220,13 @@ def main():
     ap.add_argument("--trt-arena", type=int, default=1, help="1: TRTChain arena, 0: per-engine buffers + pool")
     ap.add_argument("--fp16-features", type=int, default=1, help="FP16 backbone -> pixel decoder tensors")
     ap.add_argument("--profiles", default="exact", help="trt_common.PROFILE_SETS name")
-    ap.add_argument("--batch-eyes", action="store_true", help="one batch-2 TensorRT call for both eyes")
+    ap.add_argument("--geo-threads", type=int, default=4, choices=(1, 4, 6),
+                    help="1 serial, 4 adaptive, 6 parallel SGBM and four independent DIS directions")
+    ap.add_argument("--gpu-lr-check", action="store_true", help="check left/right disparity consistency on GPU")
+    ap.add_argument("--trt-graph", action="store_true", help="CUDA graph replay for a fixed-size TensorRT arena")
+    batch = ap.add_mutually_exclusive_group()
+    batch.add_argument("--batch-eyes", action="store_true", help="one batch-2 TensorRT call for both eyes")
+    batch.add_argument("--batch-decoder", action="store_true", help="batch only the final transformer decoder")
     ap.add_argument("--person-kernel", default="cuda", choices=("cuda", "triton"))
     ap.add_argument("--post-kernels", default="triton", choices=("triton", "torch"))
     ap.add_argument("--no-preview", action="store_true", help="no preview.mp4 (comparison with cpp/)")
@@ -246,7 +252,8 @@ def main():
                                    compose_kernel=args.compose_kernel, msda_plugin=args.msda_plugin,
                                    trt_arena=bool(args.trt_arena), fp16_features=bool(args.fp16_features),
                                    person_kernel=args.person_kernel, post_kernels=args.post_kernels,
-                                   batch_eyes=args.batch_eyes)
+                                   batch_eyes=args.batch_eyes, batch_decoder=args.batch_decoder,
+                                   geo_threads=args.geo_threads, gpu_lr_check=args.gpu_lr_check, trt_graph=args.trt_graph)
 
     if args.render:
         assert args.mode == "opt", "--render needs the GPU compositor"
@@ -258,7 +265,9 @@ def main():
         stats = run_sequence(pipe, files, args.out, timer, mon, args.dump, keys, args.skip, not args.no_preview)
     mon.stop()
     stats.update({"init_s": init_s, "mode": args.mode, "size_policy": args.size_policy, "profiles": args.profiles,
-                  "opencv_threads": cv2.getNumThreads(), "batch_eyes": args.batch_eyes, "skip": args.skip, "preview": not (args.no_preview or args.render),
+                  "opencv_threads": cv2.getNumThreads(), "batch_eyes": args.batch_eyes,
+                  "batch_decoder": args.batch_decoder, "skip": args.skip, "preview": not (args.no_preview or args.render),
+                  "gpu_lr_check": args.gpu_lr_check, "trt_graph": args.trt_graph,
                   "person_kernel": args.person_kernel, "post_kernels": args.post_kernels,
                   "ru_maxrss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024})
     with open(os.path.join(args.out, "stats.json"), "w") as fp:

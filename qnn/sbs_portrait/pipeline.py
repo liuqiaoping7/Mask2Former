@@ -12,7 +12,7 @@ Evaluation (multi-config comparison, consistency metrics) lives in eval_alpha.py
 runs offline on dumped alphas, so it is not on the latency path.
 """
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 
 import cv2
@@ -34,6 +34,7 @@ def down(x, size, interp=cv2.INTER_AREA):
 
 
 WORK_PIXELS = 960 * 540
+FLOW_KEYS = ("fbL", "ffL", "fbR", "ffR")
 
 
 def work_size(W, H, work_pixels=WORK_PIXELS):
@@ -96,19 +97,24 @@ class SBSPortraitPipeline:
                  work_pixels=WORK_PIXELS, soft=(0.4, 0.6), gf_eps=1e-4, lam=0.7, gate=0.5, bg_margin=4.0,
                  mode="opt", seg=None, size_policy="official", profiles="exact", geo_threads=4,
                  pip=None, compose_kernel="triton", geo_late_ms=5.0, msda_plugin="builtin", trt_arena=True,
-                 fp16_features=True, timer=None, person_kernel="cuda", post_kernels="triton", batch_eyes=False):
+                 fp16_features=True, timer=None, person_kernel="cuda", post_kernels="triton", batch_eyes=False,
+                 batch_decoder=False, trt_graph=False, gpu_lr_check=False):
         """mode: "opt" -- the optimized pipeline (TensorRT engines with dynamic-shape profiles,
         GPU pre / post-processing, CPU geometry overlapped in a worker thread); "ref" -- the
         reference: PyTorch FP32 model, torch person post-processing, CPU (OpenCV / numpy)
         post-processing and compositing, no overlap.
         batch_eyes: run both eyes in one TensorRT batch (opt only, supplied seg must match).
+        batch_decoder: batch only the transformer decoder (opt only, supplied seg must match).
+        trt_graph: replay TensorRT via a CUDA graph (fixed resolution, opt mode).
+        gpu_lr_check: defer the disparity consistency test to the GPU after upload (opt mode).
         seg: an existing PersonSegmenter to share between pipelines (several videos / sizes in one
         process: the engines are loaded once); otherwise one is created (size_policy, profiles).
         bg_margin: background depth margin in pixels of a 1920-wide eye (scaled to the eye).
         geo_threads: the geometry worker can run the left / right SGBM matches and the left / right
         DIS flow pairs as this many concurrent tasks (own SGBM / DIS instances each; 1 = in turn).
-        At 1080p the geometry is hidden behind the GPU; for small eyes (native size policy) the GPU
-        part gets shorter than the serial geometry, which then sets the frame time. Parallel
+        At 6 workers, also split the two directions of each DIS pair and parallelize from frame 1.
+        On a fast GPU or for small eyes (native size policy) the GPU part can get shorter
+        than the serial geometry, which then sets the frame time. By default parallel
         geometry costs 1-3 ms of GPU-path time through CPU contention when it is not needed, so it
         is switched on adaptively, when the geometry is clearly late: the GPU idles between the end
         of the segmentation and the arrival of the geometry for > geo_late_ms on average (5 ms:
@@ -138,15 +144,19 @@ class SBSPortraitPipeline:
         self.params = prm = work_params(ws)
         self.soft, self.gf = soft, (prm["gf_r"], gf_eps)
 
-        if batch_eyes and mode != "opt":
-            raise ValueError("batch_eyes requires opt mode")
-        self.batch_eyes = batch_eyes
+        if batch_eyes and batch_decoder:
+            raise ValueError("choose either batch_eyes or batch_decoder")
+        self.batch_eyes = batch_eyes or batch_decoder
+        if (self.batch_eyes or trt_graph or gpu_lr_check) and mode != "opt":
+            raise ValueError("batching, trt_graph and gpu_lr_check require opt mode")
+        self.gpu_lr_check = gpu_lr_check
         if seg is None:
             if mode == "opt":
                 seg = PersonSegmenter(config_file, weights, precision="fp16", backbone="trt", fast_decoder=True,
                                       pixel_decoder="trt", decoder="trt", profiles=profiles, size_policy=size_policy,
                                       msda_plugin=msda_plugin, trt_arena=trt_arena, fp16_features=fp16_features,
-                                      person_kernel=person_kernel, batch=2 if batch_eyes else 1)
+                                      person_kernel=person_kernel, batch=2 if self.batch_eyes else 1,
+                                      batch_decoder=batch_decoder, trt_graph=trt_graph)
             else:
                 seg = PersonSegmenter(config_file, weights, precision="fp32", fused=False, size_policy=size_policy)
         self.seg = seg
@@ -161,8 +171,12 @@ class SBSPortraitPipeline:
         if self.geo_threads > 1:  # thread-private OpenCV matchers (not thread safe)
             self.stereo_r = ts.StereoEstimator(min_d, num_d)
             self.flow_r = ts.FlowEstimator()
-            self.gpool = ThreadPoolExecutor(self.geo_threads - 1, thread_name_prefix="geo")
-        self.geo_par = False  # switched on when the geometry is on the critical path
+            # At six workers the coordinator can upload completed maps while the others run.
+            workers = 6 if self.geo_threads >= 6 else self.geo_threads - 1
+            self.gpool = ThreadPoolExecutor(workers, thread_name_prefix="geo")
+        self.geo_par = self.geo_threads >= 6
+        if self.geo_par:
+            self.forward_flows = (ts.FlowEstimator(), ts.FlowEstimator())
         self.late_ema = 0.0
         self.geo_late_ms = geo_late_ms
         self.frames = 0
@@ -328,6 +342,8 @@ class SBSPortraitPipeline:
                 if x is not None:
                     x.record_stream(cur)
             gLt, gRt, dLt, dRt, fbL, ffL, fbR, ffR = dev
+            if self.gpu_lr_check:
+                dLt, dRt = gp.check_disparity(dLt, dRt)
             gLt, gRt = gLt.float(), gRt.float()
             if flows is not None:
                 vL, phL = gp.flow_validity(self.prev_gt[0], gLt, fbL, ffL)
@@ -362,26 +378,70 @@ class SBSPortraitPipeline:
         torch.cuda.current_stream().synchronize()
         return None
 
+    def _six_way_geometry(self, gL, gR, upload):
+        """Upload completed maps on one stream while slower OpenCV jobs are still running."""
+        dev = {}
+        defer_check = upload and self.gpu_lr_check
+
+        def stage(key, array):
+            if upload:
+                with self.timer("geo.upload"), torch.cuda.stream(self.up_stream):
+                    dev[key] = self.gp.pin.up(key, array)
+
+        pg = self.prev_g
+        jobs = {"dL": (self.stereo.left, gL, gR), "dR": (self.stereo_r.right, gL, gR)}
+        if pg:
+            # DIS has mutable pyramids. Each direction needs its own estimator.
+            left_fw, right_fw = self.forward_flows
+            jobs.update(fbL=(self.flow, gL, pg[0]), ffL=(left_fw, pg[0], gL),
+                        fbR=(self.flow_r, gR, pg[1]), ffR=(right_fw, pg[1], gR))
+        pending = {self.gpool.submit(*job): key for key, job in jobs.items()}
+        stage("gL", gL)
+        stage("gR", gR)
+        maps = {}
+        for future in as_completed(pending):
+            key = pending[future]
+            maps[key] = future.result()
+            if defer_check or key in FLOW_KEYS:
+                stage(key, maps[key])
+            elif "dL" in maps and "dR" in maps:
+                self.stereo.check(maps["dL"], maps["dR"])  # in place
+                for k in ("dL", "dR"):
+                    stage(k, maps[k])
+        dL, dR = maps["dL"], maps["dR"]
+        flows = tuple(maps[k] for k in FLOW_KEYS) if pg else None
+        return dL, dR, flows, dev
+
     def cpu_geometry(self, L, R, upload=False):
         """Gray work-res images, SGBM disparities and raw DIS flows (fw + bw) for both eyes.
         upload: also copy them to the GPU on up_stream (pinned, async) right away, so the copies
-        overlap the segmentation instead of following it; returns (tensors, done event) extra."""
+        overlap the segmentation instead of following it; returns (tensors, done event) extra.
+        With upload and gpu_lr_check, disparity maps are raw until process_gpu checks them."""
         tm = self.timer
+        defer_check = upload and self.gpu_lr_check
         with tm("geo.downscale"):
             gL = cv2.cvtColor(down(L, self.ws), cv2.COLOR_BGR2GRAY)
             gR = cv2.cvtColor(down(R, self.ws), cv2.COLOR_BGR2GRAY)
-        if self.geo_par:
-            with tm("geo.parallel"):  # left / right SGBM and the two flow pairs concurrently
+        dev = None
+        if self.geo_threads >= 6:
+            with tm("geo.parallel"):
+                dL, dR, flows, dev = self._six_way_geometry(gL, gR, upload)
+        elif self.geo_par:
+            with tm("geo.parallel"):
                 pg = self.prev_g
                 fr = self.gpool.submit(self.stereo_r.right, gL, gR)
-                ffl = self.gpool.submit(lambda: (self.flow(gL, pg[0]), self.flow(pg[0], gL))) if pg else None
-                ffr = self.gpool.submit(lambda: (self.flow_r(gR, pg[1]), self.flow_r(pg[1], gR))) if pg else None
-                dL = self.stereo.left(gL, gR)
-                dL, dR = self.stereo.check(dL, fr.result())
+                if pg:
+                    ffl = self.gpool.submit(lambda: (self.flow(gL, pg[0]), self.flow(pg[0], gL)))
+                    ffr = self.gpool.submit(lambda: (self.flow_r(gR, pg[1]), self.flow_r(pg[1], gR)))
+                dL, dR = self.stereo.left(gL, gR), fr.result()
+                if not defer_check:
+                    dL, dR = self.stereo.check(dL, dR)
                 flows = (*ffl.result(), *ffr.result()) if pg else None
         else:
             with tm("geo.disparity"):
-                dL, dR = self.stereo(gL, gR)
+                dL, dR = self.stereo.left(gL, gR), self.stereo.right(gL, gR)
+                if not defer_check:
+                    dL, dR = self.stereo.check(dL, dR)
             with tm("geo.flow"):
                 flows = None
                 if self.prev_g is not None:
@@ -390,13 +450,15 @@ class SBSPortraitPipeline:
         self.prev_g = (gL, gR)
         if not upload:
             return gL, gR, dL, dR, flows
-        with tm("geo.upload"), torch.cuda.stream(self.up_stream):
-            up = self.gp.pin.up
-            fl = [up(k, f) for k, f in zip(("fbL", "ffL", "fbR", "ffR"), flows)] if flows is not None else [None] * 4
-            dev = [up("gL", gL), up("gR", gR), up("dL", dL), up("dR", dR), *fl]
-            done = torch.cuda.Event()
-            done.record(self.up_stream)
-        return gL, gR, dL, dR, flows, (dev, done)
+        if dev is None:
+            with tm("geo.upload"), torch.cuda.stream(self.up_stream):
+                maps = dict(zip(FLOW_KEYS, flows or ()))
+                maps.update(gL=gL, gR=gR, dL=dL, dR=dR)
+                dev = {k: self.gp.pin.up(k, v) for k, v in maps.items()}
+        done = torch.cuda.Event()
+        done.record(self.up_stream)
+        tensors = [dev["gL"], dev["gR"], dev["dL"], dev["dR"], *(dev.get(k) for k in FLOW_KEYS)]
+        return gL, gR, dL, dR, flows, (tensors, done)
 
     def process_cpu(self, frame):
         L, R = split_sbs(frame)

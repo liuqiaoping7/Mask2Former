@@ -110,6 +110,16 @@ class GPUPost:
         photo = (prev_w - g_cur).abs()
         return fwbw_ok & (photo < 20), photo
 
+    def check_disparity(self, dl, dr):
+        """StereoEstimator.check on raw SGBM maps. Sample both before invalidating either."""
+        def check(d, other, x):
+            # OpenCV nearest with BORDER_REPLICATE. NaN coordinates have invalid d anyway.
+            idx = x.nan_to_num().round().clamp_(0, d.shape[1] - 1).long()
+            valid = (d - other.gather(1, idx)).abs() <= 1.5
+            return d.masked_fill(~valid, float("nan"))
+
+        return check(dl, dr, self.gx - dl), check(dr, dl, self.gx + dr)
+
     def fill_disparity(self, dL, dR, pL, hL, pR, hR):
         def band(h, p):
             return self.dilate_ellipse(h | (p > 0.3))

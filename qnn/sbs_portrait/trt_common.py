@@ -47,6 +47,7 @@ PROFILES = {
 }
 PROFILE_SETS = {
     "1080p": ("p1080",),
+    "small": ("small",),  # benchmark the native 480..608 bucket without building unrelated profiles
     "official": ("p1080", "official"),
     "multires": ("p1080", "official", "small", "mid"),
     "wide": ("wide",),
@@ -276,12 +277,24 @@ class TRTChain:
     consume them (same stream) before the next call. Inter-stage hand-off is zero-copy, so a stage's input
     dtype must equal the previous stage's output dtype.
 
-    links[i] (i >= 1): {input name of stage i: output name of stage i-1}."""
+    links[i] (i >= 1): {input name of stage i: output name of stage i-1}.
+    batch_decoder runs the first two stages per eye and writes the two sets of features
+    directly into the batch-2 decoder inputs, with no concatenation or second arena.
+    cuda_graph replays the chain from a stable input buffer on a non-default stream.
+    It captures again on each resolution change, so use it for fixed-size videos."""
 
     ALIGN = 512  # setDeviceMemory requires 512-byte aligned scratch (outputs need 256)
 
-    def __init__(self, runners, links):
+    def __init__(self, runners, links, batch_decoder=False, cuda_graph=False):
         self.runners, self.links = runners, links
+        self.cuda_graph = cuda_graph
+        self.graph = None
+        self.batch_decoder = batch_decoder
+        if batch_decoder and len(runners) != 3:
+            raise ValueError("batch_decoder requires backbone, pixel decoder and decoder")
+        # (stage, eye) in stream order. Only the final decoder consumes both eyes.
+        self.calls = ((0, 0), (1, 0), (0, 1), (1, 1), (2, 0)) if batch_decoder else tuple(
+            (i, 0) for i in range(len(runners)))
         self.arena, self.version = None, 0
         self.layouts, self.bound = {}, {}
         # own execution contexts: a context keeps the device memory and tensor addresses it was given,
@@ -303,6 +316,10 @@ class TRTChain:
         return ctx
 
     def _layout(self, x_shape, stream):
+        if self.batch_decoder:
+            if x_shape[0] != 2:
+                raise ValueError("batch_decoder requires two input eyes")
+            x_shape = (1, *x_shape[1:])
         st, shapes_in = [], {self.runners[0].inputs[0]: x_shape}
         for i, r in enumerate(self.runners):
             shapes = tuple(tuple(shapes_in[n]) for n in r.inputs)
@@ -311,13 +328,24 @@ class TRTChain:
             for n, sh in zip(r.inputs, shapes):
                 ctx.set_input_shape(n, sh)
             outs = {n: tuple(ctx.get_tensor_shape(n)) for n in r.outputs}
-            nbytes = {n: self._al(_vol(sh) * torch.empty((), dtype=r.out_dtype[n]).element_size()) for n, sh in outs.items()}
+            if self.batch_decoder and i == 1:
+                if any(sh[0] != 1 for sh in outs.values()):
+                    raise ValueError("expected batch-1 pixel decoder features")
+                outs = with_batch(outs, 2)
+            sizes = {n: _vol(sh) * r.out_dtype[n].itemsize for n, sh in outs.items()}
+            nbytes = {n: self._al(size) for n, size in sizes.items()}
+            # No padding is allowed between eyes. Each binding must be 256-byte aligned.
+            if self.batch_decoder and i == 1 and sizes != nbytes:
+                raise ValueError("unaligned pixel decoder feature stride")
             st.append({"p": p, "shapes": shapes, "outs": outs, "nbytes": nbytes, "out_size": sum(nbytes.values()),
                        "scratch": self._al(ctx.update_device_memory_size_for_shapes())})
             self.bound.pop((i, p), None)  # shapes changed on this context: rebind on the next call
             if i + 1 < len(self.runners):
                 shapes_in = {a: outs[b] for a, b in self.links[i + 1].items()}
         total = max((st[i - 1]["out_size"] if i else 0) + s["scratch"] + s["out_size"] for i, s in enumerate(st))
+        if self.batch_decoder:
+            # Left features at the top must survive the right-eye backbone scratch.
+            total = max(total, st[0]["out_size"] + st[0]["scratch"] + st[1]["out_size"])
         for i, s in enumerate(st):
             bottom = i % 2 == 0
             prev = st[i - 1]["out_size"] if i else 0
@@ -334,6 +362,27 @@ class TRTChain:
         POOL.order(stream)
         r0 = self.runners[0]
         x = x.to(r0.in_dtype[r0.inputs[0]]).contiguous()
+        if not self.cuda_graph:
+            return self._execute(x, stream)
+        x.record_stream(stream)  # input may originate on a different stream
+        if self.graph is None or x.shape != self.graph_input.shape:
+            # TensorRT graphs depend on the context, shapes and all binding addresses.
+            # Drop the old capture before rebinding a context or growing the arena.
+            if self.graph is not None:
+                stream.synchronize()
+                self.graph = self.graph_output = None
+            self.graph_input = x.clone()
+            self._execute(self.graph_input, stream)  # flush shape changes outside capture
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                self.graph_output = self._execute(self.graph_input, stream)
+            self.graph = graph
+        else:
+            self.graph_input.copy_(x)
+        self.graph.replay()
+        return self.graph_output
+
+    def _execute(self, x, stream):
         key = tuple(x.shape)
         lay = self.layouts.get(key)
         if lay is None:
@@ -346,12 +395,17 @@ class TRTChain:
             self.version += 1
         base = self.arena.data_ptr()
         st = lay["stages"]
-        for i, (r, s) in enumerate(zip(self.runners, st)):
+        for i, eye in self.calls:
+            r, s = self.runners[i], st[i]
             ctx = self.ctxs[i][s["p"]]
             tag = (key, self.version)
             if self.bound.get((i, s["p"])) != tag:
                 for n, sh in zip(r.inputs, s["shapes"]):
                     ctx.set_input_shape(n, sh)
+                # Revisit a cached layout after a larger shape on the same context. TRT
+                # retains the last computed activation size until explicitly refreshed.
+                if ctx.update_device_memory_size_for_shapes() > s["scratch"]:
+                    raise RuntimeError(f"stage {i} scratch exceeds cached arena layout")
                 ctx.set_device_memory(base + s["scratch_off"], s["scratch"])
                 for n, off in s["out_off"].items():
                     ctx.set_tensor_address(n, base + off)
@@ -361,7 +415,10 @@ class TRTChain:
                 self.bound[(i, s["p"])] = tag
                 r.switches += 1
             if i == 0:
-                ctx.set_tensor_address(r.inputs[0], x.data_ptr())
+                ctx.set_tensor_address(r.inputs[0], x[eye].data_ptr() if eye else x.data_ptr())
+            elif self.batch_decoder and i == 1:
+                for n, off in s["out_off"].items():
+                    ctx.set_tensor_address(n, base + off + eye * (s["nbytes"][n] // 2))
             if not ctx.execute_async_v3(stream.cuda_stream):
                 raise RuntimeError("TensorRT execution failed")
         x.record_stream(stream)

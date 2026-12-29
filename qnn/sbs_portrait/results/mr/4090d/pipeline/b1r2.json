@@ -1,0 +1,63 @@
+{
+ "commit": "9124f88",
+ "frames": 150,
+ "profile_sync": false,
+ "first_frame_unix": 1798515066.1432183,
+ "eye_wh": [
+  1920,
+  1080
+ ],
+ "work_wh": [
+  960,
+  540
+ ],
+ "work_params": {
+  "ellipse": 31,
+  "core": 9,
+  "gf_r": 4
+ },
+ "geo_parallel": true,
+ "e2e_ms": {
+  "median": 51.96440499639721,
+  "mean": 52.17146479234753,
+  "p95": 57.65374675029307,
+  "std": 3.1016404918316844,
+  "first": 104.18033199675847
+ },
+ "fps": 19.24394208053247,
+ "modules_ms": {
+  "geo.parallel": 44.45611749906675,
+  "geo.wait": 41.36565599765163,
+  "seg.model": 3.808253495662939,
+  "geo.upload": 3.214263000700157,
+  "gpu.post": 1.8548654988990165,
+  "gpu.upload_frame": 1.7893944968818687,
+  "seg.person": 1.5338775046984665,
+  "geo.downscale": 1.0566560013103299,
+  "gpu.compose+d2h": 0.87643649749225,
+  "seg.preprocess": 0.19638900266727433,
+  "read": 0.014124500012258068,
+  "encode": 0.0003525019565131515
+ },
+ "torch_max_allocated_mb": 436.52099609375,
+ "torch_max_reserved_mb": 514.0,
+ "gpu": "NVIDIA GeForce RTX 4090 D",
+ "trt_mem_mb": {
+  "arena": 278.1044921875,
+  "pool": 0.0,
+  "out_bufs": 0
+ },
+ "gpu_mem_peak_mb_nvml": 1394.0,
+ "rss_peak_mb": 2141.66796875,
+ "init_s": 2.5067785130013363,
+ "mode": "opt",
+ "size_policy": "official",
+ "profiles": "1080p",
+ "opencv_threads": 6,
+ "batch_eyes": false,
+ "skip": 20,
+ "preview": false,
+ "person_kernel": "triton",
+ "post_kernels": "triton",
+ "ru_maxrss_mb": 2137.453125
+}

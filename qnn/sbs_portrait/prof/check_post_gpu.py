@@ -1,9 +1,21 @@
-"""dilate_ellipse vs conv2d(ellipse) > 0 (must be identical) and separable vs 2-D box filter."""
+"""Check disparity consistency, ellipse dilation and the separable box filter against references."""
 import os, sys, cv2, numpy as np, torch, torch.nn.functional as F
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gpu_post import GPUPost
+from temporal_stereo import StereoEstimator
 bg = np.zeros((1080, 1920, 3), np.uint8)
 gp = GPUPost((960, 540), bg, bg)
+# Include negative disparities, exact half pixels, invalid matches and replicated borders.
+rng = np.random.default_rng(17)
+for span in (2, 32):
+    dl, dr = rng.integers(-16 * span, 16 * span, (2, 540, 960)).astype(np.float32) / 16
+    dl[:, ::7] = np.nan
+    dr[::11] = np.nan
+    dl[0] = dr[0] = 0.5
+    actual = gp.check_disparity(torch.from_numpy(dl).cuda(), torch.from_numpy(dr).cuda())
+    for result, expected in zip(actual, StereoEstimator.check(dl, dr)):
+        np.testing.assert_array_equal(result.cpu().numpy(), expected)
+print("disparity check matches OpenCV")
 ell = torch.from_numpy(cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)).astype(np.float32))[None, None].cuda()
 g = torch.Generator(device="cuda").manual_seed(0)
 bad = 0

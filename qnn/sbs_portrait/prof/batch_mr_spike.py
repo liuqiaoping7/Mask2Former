@@ -62,6 +62,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--profiles", default="exact")
     ap.add_argument("--frame", default=os.path.expanduser("~/data/sbs/portrait_0121/0001.jpg"))
+    ap.add_argument("--b2-first", action="store_true", help="reverse execution order to check timing bias")
     ap.add_argument("--iters", type=int, default=30)
     ap.add_argument("--out", default="results/mr/batch")
     a = ap.parse_args()
@@ -91,8 +92,11 @@ def main():
             for i in range(5 + a.iters):
                 e1 = [[torch.cuda.Event(enable_timing=True) for _ in range(4)] for _ in range(2)]
                 e2 = [torch.cuda.Event(enable_timing=True) for _ in range(4)]
+                if a.b2_first:
+                    o2 = chain(s2, x2, e2)
                 o1 = [{k: v.clone() for k, v in chain(s1, x, e).items()} for x, e in zip(x1, e1)]
-                o2 = chain(s2, x2, e2)
+                if not a.b2_first:
+                    o2 = chain(s2, x2, e2)
                 torch.cuda.synchronize()
                 if i >= 5:
                     t1.append([sum(e[k].elapsed_time(e[k + 1]) for e in e1) for k in range(3)])
@@ -108,6 +112,7 @@ def main():
              "act_mem_mb": {"b1": act_mem(s1, 1, hp, wp), "b2": act_mem(s2, 2, hp, wp)},
              "mask_sign_agree": float(((m1 >= 0) == (m2 >= 0)).float().mean()),
              "mask_rel": float((m1 - m2).norm() / m1.norm())}
+        r["b2_first"] = a.b2_first
         r["pair_ms"] = {key: {"p50": float(np.median(ms)), "p95": float(np.percentile(ms, 95))}
                         for key, ms in totals.items()}
         res[f"{hp}x{wp}"] = r

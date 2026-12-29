@@ -30,7 +30,8 @@ class PersonSegmenter:
     def __init__(self, config_file=DEFAULT_CONFIG, weights=DEFAULT_WEIGHTS, opts=(), precision="fp32",
                  backbone="torch", eye_hw=None, trt_plan=None, fused=True, fast_decoder=False,
                  compile_decoders=False, pixel_decoder="torch", decoder="torch", profiles="exact",
-                 size_policy="official", batch=1, msda_plugin="builtin", trt_arena=True, fp16_features=True, person_kernel="cuda"):
+                 size_policy="official", batch=1, msda_plugin="builtin", trt_arena=True, fp16_features=True,
+                 person_kernel="cuda", batch_decoder=False, trt_graph=False):
         """precision: "fp32" (reference) or "fp16" -- FP16 autocast for the whole model (the pixel
         decoder's FP32 forcing is lifted, only the MSDeformAttn kernel stays FP32; TF32 matmul is
         enabled for the remaining FP32 GEMMs) and FP16 person post-processing in person().
@@ -47,6 +48,9 @@ class PersonSegmenter:
         windows; stage 3 = 18 of the 24 blocks at 1/16 scale, so a side of 800 -> 50 tokens runs
         as 60, +20% work; 768 -> 48 needs none). Non-uniform resize, mapped back exactly by person().
         batch: engine batch size (2 = both eyes in one call: person() then takes both eyes).
+        batch_decoder: for batch=2, use batch-1 backbone and pixel decoder engines, then
+        a batch-2 transformer decoder (TensorRT arena only).
+        trt_graph: use CUDA graph replay for the TensorRT arena, for fixed-size video.
         msda_plugin: MSDA in the pixel-decoder engine -- "builtin" (TensorRT's plugin) or "upstream"
         (plugin wrapping this project's CUDA kernel, FP32 only; comparison reference, trt_msda_plugin.py).
         trt_arena: run the three engines as a trt_common.TRTChain (scratch and inter-stage tensors in
@@ -68,6 +72,10 @@ class PersonSegmenter:
         decoder: "torch" or "trt" (needs pixel_decoder="trt" and fast_decoder) -- the inference
         transformer decoder as a TensorRT FP16 engine fed by the pixel-decoder engine's NHWC
         outputs (trt_decoder.py); nothing is compiled then."""
+        if (batch_decoder or trt_graph) and not (trt_arena and backbone == pixel_decoder == decoder == "trt"):
+            raise ValueError("batch_decoder and trt_graph require all three TensorRT stages in the arena")
+        if batch_decoder and batch != 2:
+            raise ValueError("batch_decoder requires batch=2")
         cfg = get_cfg()
         add_deeplab_config(cfg)
         add_maskformer2_config(cfg)
@@ -118,30 +126,35 @@ class PersonSegmenter:
                 head.predictor.forward = torch.compile(head.predictor.forward, **opts)
         self.trt = self.trt_pd = self.trt_td = self.chain = None
         if backbone == "trt":
-            self._load_engines(profiles, pixel_decoder, decoder, fast_decoder, batch, msda_plugin, fp16_features)
+            self._load_engines(profiles, pixel_decoder, decoder, fast_decoder, batch, msda_plugin, fp16_features,
+                               batch_decoder)
             if trt_arena and self.trt_td is not None:
                 import trt_common as tc
                 self.chain = tc.TRTChain([self.trt, self.trt_pd, self.trt_td],
                                          [None, {k: k for k in ("res2", "res3", "res4", "res5")},
-                                          {"ms0": "ms0", "ms1": "ms1", "ms2": "ms2", "mf": "mask_features"}])
+                                          {"ms0": "ms0", "ms1": "ms1", "ms2": "ms2", "mf": "mask_features"}],
+                                         batch_decoder=batch_decoder, cuda_graph=trt_graph)
 
     def _load_engines(self, profiles, pixel_decoder, decoder, fast_decoder, batch=1, msda_plugin="builtin",
-                      fp16_features=False):
+                      fp16_features=False, batch_decoder=False):
         """Build (first use) and load the dynamic-shape engines; releases the torch weights."""
         import trt_common as tc
         from trt_backbone import TRTBackbone
         from trt_backbone import build_engine as build_bb
 
         prof = tc.profile_list(profiles)
-        tag = profiles if isinstance(profiles, str) else "custom"
-        tag = f"{tag}_{tc.plan_tag(prof)}" + (f"_b{batch}" if batch > 1 else "")
+        name = profiles if isinstance(profiles, str) else "custom"
+        base_tag = f"{name}_{tc.plan_tag(prof)}"
+        front_batch = 1 if batch_decoder else batch
+        tag = base_tag + (f"_b{front_batch}" if front_batch > 1 else "")
+        decoder_tag = base_tag + (f"_b{batch}" if batch > 1 else "")
         wdir = os.path.join(REPO, "weights")
         head = self.model.sem_seg_head
         chans = {k: v.channels for k, v in self.model.backbone.output_shape().items()}
         f16f = "_f16f" if fp16_features and pixel_decoder == "trt" else ""
         plan = os.path.join(wdir, f"swinl_backbone_fp16_{tag}{f16f}.plan")
         if not os.path.exists(plan):
-            build_bb(self.model.backbone, plan, prof, batch=batch, out_fp16=bool(f16f))
+            build_bb(self.model.backbone, plan, prof, batch=front_batch, out_fp16=bool(f16f))
         self.trt = TRTBackbone(plan)
         self.model.backbone.to("meta")  # release the torch backbone weights
         if pixel_decoder == "trt":
@@ -150,14 +163,15 @@ class PersonSegmenter:
             up = "_msdaup" if msda_plugin == "upstream" else ""
             pd_plan = os.path.join(wdir, f"pixel_decoder_fp16_{tag}{up}{f16f}.plan")
             if not os.path.exists(pd_plan):
-                build_pd(head.pixel_decoder, pd_plan, prof, chans=chans, batch=batch, msda=msda_plugin, in_fp16=bool(f16f))
+                build_pd(head.pixel_decoder, pd_plan, prof, chans=chans, batch=front_batch, msda=msda_plugin,
+                         in_fp16=bool(f16f))
             self.trt_pd = TRTPixelDecoder(pd_plan, msda=msda_plugin)
             head.pixel_decoder.to("meta")
             if decoder == "trt":
                 assert fast_decoder, "the decoder engine is exported from the inference forward"
                 from trt_decoder import TRTDecoder
                 from trt_decoder import build_engine as build_td
-                td_plan = os.path.join(wdir, f"decoder_fp16_{tag}.plan")
+                td_plan = os.path.join(wdir, f"decoder_fp16_{decoder_tag}.plan")
                 if not os.path.exists(td_plan):
                     build_td(head.predictor, td_plan, prof, batch=batch)
                 self.trt_td = TRTDecoder(td_plan)
